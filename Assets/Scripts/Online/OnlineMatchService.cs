@@ -31,15 +31,24 @@ namespace WipedOut.Online
         // Tipos de jugada que entiende PlayMove (los mismos textos que MoveKind en el servidor).
         private const string KindPlace = "place";
         private const string KindReveal = "reveal";
-        private const string KindRevealMany = "reveal_many";
         private const string KindValidate = "validate";
         private const string KindForfeit = "forfeit";
 
         private readonly ConcurrentQueue<string> incoming = new ConcurrentQueue<string>();
         private readonly Dictionary<string, string> pendingRequestIds = new Dictionary<string, string>();
 
+        // Cuánto espera una jugada crítica (colocar, destapar...) a que termine otra llamada en curso
+        // (por ejemplo un GetMatchState) antes de rendirse.
+        private const float PlayMoveWaitSeconds = 3f;
+
         private ISubscriptionEvents subscription;
         private bool busy;
+
+        // Candado propio del envío de posición: moverse nunca bloquea una jugada ni al revés.
+        private bool movementBusy;
+
+        // Se incrementa en Leave(): las respuestas de llamadas anteriores a ese momento se descartan.
+        private int generation;
         private volatile bool refreshRequested;
 
         /// <summary>Contenido del push: solo "algo cambió en esta partida".</summary>
@@ -110,16 +119,6 @@ namespace WipedOut.Online
             return PlayMoveAsync(KindReveal, cellIndex, "reveal:" + Current?.turnNumber + ":" + cellIndex);
         }
 
-        /// <summary>
-        /// Botón rojo 3D: destapa en el turno actual las casillas preseleccionadas por el jugador
-        /// (una sola jugada con varias casillas).
-        /// </summary>
-        public Task<OnlineMatchView> RevealManyAsync(int[] cells)
-        {
-            int count = cells != null ? cells.Length : 0;
-            return PlayMoveAsync(KindRevealMany, -1, "reveal_many:" + Current?.turnNumber + ":" + count, cells);
-        }
-
         /// <summary>Botón rojo: afirmo que ya no quedan casillas seguras sin destapar.</summary>
         public Task<OnlineMatchView> ValidateAsync()
         {
@@ -150,14 +149,33 @@ namespace WipedOut.Online
                     { "x", x },
                     { "z", z }
                 },
-                accept: false);
+                accept: false,
+                movement: true);
         }
 
-        private Task<OnlineMatchView> PlayMoveAsync(string kind, int cell, string actionKey, int[] cells = null)
+        private async Task<OnlineMatchView> PlayMoveAsync(string kind, int cell, string actionKey)
         {
             if (Current == null)
             {
-                return Task.FromResult<OnlineMatchView>(null);
+                return null;
+            }
+
+            // Si hay otra llamada en curso (p. ej. un refresh) se espera un poco en lugar de perder la jugada.
+            float deadline = Time.realtimeSinceStartup + PlayMoveWaitSeconds;
+            while (busy && Time.realtimeSinceStartup < deadline)
+            {
+                await Task.Yield();
+            }
+
+            if (Current == null)
+            {
+                return null;
+            }
+
+            if (busy)
+            {
+                Failed?.Invoke("El servidor está ocupado. Vuelve a intentarlo.");
+                return null;
             }
 
             var args = new Dictionary<string, object>
@@ -168,12 +186,7 @@ namespace WipedOut.Online
                 { "cell", cell },
             };
 
-            if (cells != null)
-            {
-                args["cells"] = cells;
-            }
-
-            return CallAsync(
+            return await CallAsync(
                 "PlayMove",
                 actionKey,
                 args);
@@ -202,10 +215,19 @@ namespace WipedOut.Online
         /// <summary>Olvida la partida actual (no abandona: para eso está <see cref="ForfeitAsync"/>).</summary>
         public void Leave()
         {
+            // Invalida las llamadas en vuelo: su respuesta (de la partida anterior) ya no se acepta.
+            generation++;
+            busy = false;
+            movementBusy = false;
+
             Current = null;
             CurrentReceivedAt = 0f;
             refreshRequested = false;
             pendingRequestIds.Clear();
+
+            while (incoming.TryDequeue(out _))
+            {
+            }
         }
 
         // ------------------------------------------------------------------ servicios
@@ -359,7 +381,7 @@ namespace WipedOut.Online
         // ------------------------------------------------------------------ llamadas
 
         private async Task<OnlineMatchView> CallAsync(
-            string function, string actionKey, Dictionary<string, object> args, bool accept = true)
+            string function, string actionKey, Dictionary<string, object> args, bool accept = true, bool movement = false)
         {
             if (!IsReady)
             {
@@ -367,7 +389,7 @@ namespace WipedOut.Online
                 return null;
             }
 
-            if (busy)
+            if (movement ? movementBusy : busy)
             {
                 return null;
             }
@@ -377,11 +399,26 @@ namespace WipedOut.Online
                 args["requestId"] = RequestIdFor(actionKey);
             }
 
-            busy = true;
+            int callGeneration = generation;
+            if (movement)
+            {
+                movementBusy = true;
+            }
+            else
+            {
+                busy = true;
+            }
+
             try
             {
                 string json = await CloudCodeService.Instance.CallModuleEndpointAsync<string>(
                     ModuleName, function, args);
+
+                // Mientras esperaba se hizo Leave(): es una respuesta de la partida anterior.
+                if (callGeneration != generation)
+                {
+                    return null;
+                }
 
                 OnlineMatchView view = Parse(json);
                 if (view == null)
@@ -433,7 +470,18 @@ namespace WipedOut.Online
             }
             finally
             {
-                busy = false;
+                // Tras un Leave() los candados ya se reiniciaron (y puede haber una llamada nueva en curso).
+                if (callGeneration == generation)
+                {
+                    if (movement)
+                    {
+                        movementBusy = false;
+                    }
+                    else
+                    {
+                        busy = false;
+                    }
+                }
             }
         }
 

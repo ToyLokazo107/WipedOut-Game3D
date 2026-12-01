@@ -188,7 +188,21 @@ namespace WipedOut.Online
             }
 
             // Sin partida activa: volver al menú principal en lugar de dejar al jugador mirando el suelo.
+            ResetMatchState();
             SceneManager.LoadScene("MainMenu");
+        }
+
+        /// <summary>
+        /// Olvida por completo la partida anterior (servicio y pantalla) para que la siguiente no herede
+        /// el panel de victoria/derrota ni una vista terminada.
+        /// </summary>
+        private void ResetMatchState()
+        {
+            service.Leave();
+            builtSize = -1;
+            nextPoll = 0f;
+            nextWake = 0f;
+            Render(null);
         }
 
         /// <summary>Activa la pantalla y muestra el overlay (para entrar a SampleScene).</summary>
@@ -207,6 +221,10 @@ namespace WipedOut.Online
         /// <summary>Oculta el overlay y desactiva la pantalla (para volver al menú sin dejar el lobby encima).</summary>
         public void Hide()
         {
+            // Una partida terminada no debe reaparecer (con su pantalla de derrota) al volver a entrar.
+            if (service.Current != null && service.Current.IsFinished)
+                ResetMatchState();
+
             if (overlay != null)
                 overlay.SetActive(false);
             gameObject.SetActive(false);
@@ -218,6 +236,8 @@ namespace WipedOut.Online
             if (await service.EnsureReadyAsync(profileInput.text))
             {
                 await service.SubscribeAsync();
+                ResetMatchState();
+                SetText(lobbyStatus, "Creando sala...");
                 _ = service.CreateAsync();
             }
         }
@@ -235,6 +255,8 @@ namespace WipedOut.Online
             if (await service.EnsureReadyAsync(profileInput.text))
             {
                 await service.SubscribeAsync();
+                ResetMatchState();
+                SetText(lobbyStatus, "Uniéndose...");
                 _ = service.JoinAsync(code);
             }
         }
@@ -270,15 +292,12 @@ namespace WipedOut.Online
 
         private void OnLeaveClicked()
         {
-            service.Leave();
-            builtSize = -1;
-            Render(null);
+            ResetMatchState();
         }
 
         private void OnReturnToMenuClicked()
         {
-            service.Leave();
-            builtSize = -1;
+            ResetMatchState();
             SceneManager.LoadScene("MainMenu");
         }
 
@@ -407,8 +426,8 @@ namespace WipedOut.Online
                     return "¡MEMORIZA!";
                 case OnlinePhase.Search:
                     return view.IsMyTurn
-                        ? "TU TURNO - BUSCA LAS CASILLAS SEGURAS"
-                        : "TURNO DEL RIVAL";
+                        ? "TU TURNO - HAZ CLIC EN UNA CASILLA SEGURA"
+                        : "TURNO DEL RIVAL - ESPERANDO JUGADA";
                 default:
                     return string.Empty;
             }

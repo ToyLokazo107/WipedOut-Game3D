@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.UI;
 #if ENABLE_INPUT_SYSTEM
@@ -126,8 +127,15 @@ namespace WipedOut.Board
         private Vector2 movementBounds = new Vector2(9.5f, 9.5f);
         private readonly Dictionary<Collider, Vector2Int> tileCells = new Dictionary<Collider, Vector2Int>();
 
-        private readonly HashSet<int> preselectedCells = new HashSet<int>();
         private bool redButtonPending;
+
+        // Hay una jugada (colocar, destapar o validar) esperando respuesta: se ignoran más clics.
+        private bool playInFlight;
+
+        // El tablero 3D está visible porque hay una partida online en curso.
+        private bool boardActive;
+
+        private Material tileMaterial;
         private float redButtonConfirmDeadline;
         private float redButtonHintUntil;
 
@@ -149,6 +157,11 @@ namespace WipedOut.Board
             ResolveControllers();
             ResolveMapBounds();
             ResolveRedButton();
+
+            // Estado limpio en cada escena nueva: ambos jugadores reaparecen en sus esquinas iniciales.
+            spawnedSeat = 0;
+            boardActive = false;
+            playInFlight = false;
             SetBoardVisible(false);
         }
 
@@ -162,6 +175,9 @@ namespace WipedOut.Board
         {
             ResolveControllers();
             SubscribeToControllers();
+
+            // El servicio online persiste entre escenas: se enlaza ya (y se pinta la sala activa, si la hay).
+            LinkOnlineService();
         }
 
         private void OnDisable()
@@ -169,19 +185,52 @@ namespace WipedOut.Board
             UnsubscribeFromControllers();
         }
 
+        private void OnDestroy()
+        {
+            // La pantalla online y su servicio persisten entre escenas (DontDestroyOnLoad): si este tablero
+            // se destruye sin desuscribirse, el siguiente ViewChanged llamaría a un objeto muerto.
+            UnlinkOnlineService();
+        }
+
+        /// <summary>Enlaza con la pantalla/servicio online persistentes y pinta la sala activa si ya existe.</summary>
+        private void LinkOnlineService()
+        {
+            OnlineMatchScreen screen = OnlineMatchScreen.Instance;
+            if (screen == null)
+                return;
+
+            UnlinkOnlineService();
+
+            onlineScreen = screen;
+            onlineService = screen.Service;
+            onlineService.ViewChanged += ApplyOnlineView;
+
+            // Si ya hay una sala (el tablero nace después que la partida), se dibuja de cero ahora mismo.
+            if (onlineService.Current != null)
+                ApplyOnlineView(onlineService.Current);
+        }
+
+        private void UnlinkOnlineService()
+        {
+            if (onlineService != null)
+                onlineService.ViewChanged -= ApplyOnlineView;
+
+            onlineService = null;
+            onlineScreen = null;
+        }
+
         private void Update()
         {
-            // Enlaza una sola vez con la pantalla online (que se crea al final de cargar la escena)
-            // para dibujar en el tablero 3D la vista que devuelve el servidor.
-            if (onlineScreen == null)
-            {
-                onlineScreen = OnlineMatchScreen.Instance;
-                if (onlineScreen != null)
-                {
-                    onlineScreen.Service.ViewChanged += ApplyOnlineView;
-                    onlineService = onlineScreen.Service;
-                }
-            }
+            if (this == null)
+                return;
+
+            // Enlaza con la pantalla online (que se crea al final de cargar la escena y persiste entre
+            // escenas). Si la instancia cambió, se vuelve a enlazar con la nueva.
+            if (onlineScreen == null || onlineScreen != OnlineMatchScreen.Instance)
+                LinkOnlineService();
+
+            if (boardActive && onlineService != null && onlineService.Current == null)
+                ResetForNewMatch();
 
             SyncLocalMovement();
             UpdateRemoteAvatar();
@@ -230,7 +279,7 @@ namespace WipedOut.Board
         /// <summary>Dibuja el estado de una partida online (vista autorizada del servidor).</summary>
         public void ApplyOnlineView(OnlineMatchView view)
         {
-            if (view == null)
+            if (this == null || view == null)
                 return;
 
             int size = view.size;
@@ -246,6 +295,7 @@ namespace WipedOut.Board
 
             ApplyCellStates(size, view.cells, view.mines, view.mineOwners, minesVisible);
             SetBoardVisible(true);
+            boardActive = true;
 
             SetupPlayers(view);
         }
@@ -359,20 +409,12 @@ namespace WipedOut.Board
 
             Color color = GetCellColor(state, owner, minesVisibleBuffer);
 
-            bool preselected = preselectedCells.Contains(cell);
-            if (preselected)
-                color = Color.Lerp(color, player1SelectionColor, selectionTint);
-
             if (hoveredCell.x >= 0 && tile.gridPosition == hoveredCell)
             {
-                // Solo la casilla disponible (oculta y sin mina colocada) se resalta en amarillo; la ya
-                // marcada conserva su color de selección y apenas se aclara para no ocultar que está elegida.
+                // Solo la casilla disponible (oculta y sin mina colocada) se resalta en amarillo.
                 bool available = state == -1 && owner == 0;
                 if (available)
-                {
-                    float strength = preselected ? hoverTint * 0.5f : hoverTint;
-                    color = Color.Lerp(color, hoverColor, strength);
-                }
+                    color = Color.Lerp(color, hoverColor, hoverTint);
             }
 
             ApplyTileColor(tile, color);
@@ -493,10 +535,39 @@ namespace WipedOut.Board
                 tileObject.transform.localScale = new Vector3(tileSize, tileHeight, tileSize);
                 tileObject.transform.localPosition =
                     localPosition + Vector3.up * (tileHeight * 0.5f);
+
+                // El material por defecto de la primitiva sale magenta en URP: se usa el Lit de URP.
+                Renderer tileRenderer = tileObject.GetComponent<Renderer>();
+                if (tileRenderer != null)
+                {
+                    if (tileMaterial == null)
+                        tileMaterial = CreateLitMaterial(hiddenTileColor);
+
+                    if (tileMaterial != null)
+                        tileRenderer.sharedMaterial = tileMaterial;
+                }
             }
 
             tileObject.name = "Tile_" + x + "_" + y;
             return tileObject;
+        }
+
+        /// <summary>Material con el shader Lit de URP (fallback a Standard) y el color indicado.</summary>
+        private static Material CreateLitMaterial(Color color)
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null)
+                shader = Shader.Find("Standard");
+
+            if (shader == null)
+                return null;
+
+            Material material = new Material(shader);
+            if (material.HasProperty(BaseColorId))
+                material.SetColor(BaseColorId, color);
+            if (material.HasProperty(ColorId))
+                material.SetColor(ColorId, color);
+            return material;
         }
 
         /// <summary>Evita que un prefab con escala negativa dispare el aviso del BoxCollider.</summary>
@@ -546,6 +617,31 @@ namespace WipedOut.Board
 
             if (tilesRoot != null)
                 tilesRoot.gameObject.SetActive(visible);
+
+            // Al ocultar el tablero la siguiente partida debe reaparecer en las esquinas iniciales.
+            if (!visible)
+                spawnedSeat = 0;
+        }
+
+        /// <summary>
+        /// Se llamó a Leave() (o se volvió al menú): oculta el tablero, descarta al rival y reinicia los
+        /// estados de la partida anterior para que la siguiente empiece limpia.
+        /// </summary>
+        private void ResetForNewMatch()
+        {
+            boardActive = false;
+            SetBoardVisible(false);
+
+            if (remoteAvatar != null)
+            {
+                Destroy(remoteAvatar.gameObject);
+                remoteAvatar = null;
+            }
+
+            lastSentPosition = new Vector3(float.NaN, float.NaN, float.NaN);
+            hoveredCell = new Vector2Int(-1, -1);
+            playInFlight = false;
+            ResetRedButtonInteraction();
         }
 
         // --------------------------------------------------- jugadores online (spawn y movimiento)
@@ -634,20 +730,9 @@ namespace WipedOut.Board
             Renderer renderer = avatar.GetComponent<Renderer>();
             if (renderer != null)
             {
-                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
-                if (shader == null)
-                    shader = Shader.Find("Standard");
-
-                if (shader != null)
-                {
-                    Material material = new Material(shader);
-                    Color avatarColor = new Color(1f, 0.25f, 0.2f);
-                    if (material.HasProperty(BaseColorId))
-                        material.SetColor(BaseColorId, avatarColor);
-                    if (material.HasProperty(ColorId))
-                        material.SetColor(ColorId, avatarColor);
+                Material material = CreateLitMaterial(new Color(1f, 0.25f, 0.2f));
+                if (material != null)
                     renderer.material = material;
-                }
             }
 
             PlayerController3D localPlayer = LocalPlayer;
@@ -712,8 +797,8 @@ namespace WipedOut.Board
         /// <summary>
         /// Interacción con el ratón: con el cursor bloqueado (FPS), un clic izquierdo dispara la casilla que
         /// está bajo la mira central (raycast desde el centro de la pantalla) según la fase actual. En la fase
-        /// de búsqueda, el clic sobre una casilla oculta la marca/desmarca como preselección (no se destapa) y
-        /// el botón rojo (doble clic) envía la preselección al servidor.
+        /// de búsqueda, 1 clic sobre una casilla oculta envía de inmediato la jugada de destapar (el servidor
+        /// pasa el turno si es segura, o resta una vida si es mina). El botón rojo valida el fin del nivel.
         /// </summary>
         private void HandleTileClick()
         {
@@ -724,7 +809,7 @@ namespace WipedOut.Board
                 return;
 
             OnlineMatchView view = onlineService.Current;
-            if (view == null || view.status != OnlineStatus.Playing || !view.IsMyTurn)
+            if (view == null || view.status != OnlineStatus.Playing)
                 return;
 
             if (!ReadLeftClick())
@@ -733,17 +818,18 @@ namespace WipedOut.Board
             if (!TryGetCenterRay(out Ray ray))
                 return;
 
-            // El botón rojo se comprueba antes que las casillas: solo interactúa en búsqueda y gana al suelo.
-            if (IsRedButtonActive() && RayHitsRedButton(ray))
-            {
-                HandleRedButtonClick();
-                return;
-            }
-
+            // Se recorren los impactos del más cercano al más lejano: gana lo que esté delante, sea el botón
+            // rojo o una casilla. Así no se pulsa el botón a través de una grilla ni al revés.
             Vector2Int cell = default;
             bool found = false;
-            foreach (RaycastHit hit in Physics.RaycastAll(ray, 100f))
+            foreach (RaycastHit hit in RaycastSorted(ray))
             {
+                if (BelongsToRedButton(hit.collider))
+                {
+                    HandleRedButtonClick(view);
+                    return;
+                }
+
                 if (tileCells.TryGetValue(hit.collider, out cell))
                 {
                     found = true;
@@ -751,19 +837,57 @@ namespace WipedOut.Board
                 }
             }
 
-            if (!found)
+            if (!found || !view.IsMyTurn || playInFlight)
                 return;
 
             int cellIndex = GameManager.CellIndex(cell.x, cell.y, GridWidth);
 
             if (view.phase == OnlinePhase.Placement)
             {
-                _ = onlineService.PlaceMineAsync(cellIndex);
+                RunPlay(() => onlineService.PlaceMineAsync(cellIndex));
             }
             else if (view.phase == OnlinePhase.Search)
             {
-                TogglePreselection(view, cellIndex);
+                // Solo las casillas blancas todavía ocultas se pueden destapar.
+                if (view.cells == null || cellIndex < 0 || cellIndex >= view.cells.Length || view.cells[cellIndex] != -1)
+                    return;
+
+                RunPlay(() => onlineService.RevealAsync(cellIndex));
             }
+        }
+
+        /// <summary>
+        /// Envía una jugada y bloquea nuevos clics hasta que el servidor responda (evita dobles clics).
+        /// Devuelve la vista del servidor, o null si la llamada falló.
+        /// </summary>
+        private async Task<OnlineMatchView> RunPlay(Func<Task<OnlineMatchView>> play)
+        {
+            playInFlight = true;
+            OnlineMatchView result = null;
+            try
+            {
+                result = await play();
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("[BoardController] La jugada falló: " + exception.Message);
+            }
+            finally
+            {
+                playInFlight = false;
+            }
+
+            return result;
+        }
+
+        private static readonly Comparison<RaycastHit> ByDistance = (a, b) => a.distance.CompareTo(b.distance);
+
+        /// <summary>Todos los impactos del rayo ordenados del más cercano al más lejano (RaycastAll no ordena).</summary>
+        private static RaycastHit[] RaycastSorted(Ray ray)
+        {
+            RaycastHit[] hits = Physics.RaycastAll(ray, 100f);
+            Array.Sort(hits, ByDistance);
+            return hits;
         }
 
         /// <summary>Raycast desde el centro exacto de la pantalla (donde está la mira).</summary>
@@ -788,14 +912,18 @@ namespace WipedOut.Board
 
             if (Cursor.lockState == CursorLockMode.Locked && TryGetCenterRay(out Ray ray))
             {
-                bool tileFound = false;
-                foreach (RaycastHit hit in Physics.RaycastAll(ray, 100f))
+                // El primer impacto relevante (casilla o botón rojo) es el único resaltado.
+                bool buttonActive = IsRedButtonActive();
+                foreach (RaycastHit hit in RaycastSorted(ray))
                 {
-                    if (!tileFound && tileCells.TryGetValue(hit.collider, out cell))
-                        tileFound = true;
-
-                    if (IsRedButtonActive() && BelongsToRedButton(hit.collider))
+                    if (buttonActive && BelongsToRedButton(hit.collider))
+                    {
                         buttonHovered = true;
+                        break;
+                    }
+
+                    if (tileCells.TryGetValue(hit.collider, out cell))
+                        break;
                 }
             }
 
@@ -855,11 +983,18 @@ namespace WipedOut.Board
                     bubble.transform.rotation = camera.transform.rotation;
             }
 
-            // Fuera de la fase de búsqueda (o del turno) el botón queda apagado y todo se resetea.
+            // Fuera de la fase de búsqueda (o del turno) la confirmación pendiente se cancela. El aviso de
+            // "solo puedes validar..." se conserva hasta que pase su plazo.
             if (!active)
             {
-                preselectedCells.Clear();
-                ResetRedButtonInteraction();
+                redButtonPending = false;
+                redButtonConfirmDeadline = 0f;
+
+                if (redButtonHintUntil > 0f && Time.realtimeSinceStartup < redButtonHintUntil)
+                    return;
+
+                redButtonHintUntil = 0f;
+                HideBubble();
                 return;
             }
 
@@ -878,7 +1013,7 @@ namespace WipedOut.Board
 
                 float remaining = Mathf.Max(0f, redButtonConfirmDeadline - Time.realtimeSinceStartup);
                 int seconds = Mathf.CeilToInt(remaining);
-                ShowBubble("¿Estás seguro que quieres apretar el botón? (" + seconds + "s)");
+                ShowBubble("¿Seguro que ya no quedan casillas seguras? Haz clic de nuevo para validar (" + seconds + "s)");
             }
             else if (redButtonHintUntil > 0f && Time.realtimeSinceStartup >= redButtonHintUntil)
             {
@@ -888,16 +1023,30 @@ namespace WipedOut.Board
         }
 
         /// <summary>
-        /// Clic sobre el botón rojo: sin preselección muestra un aviso; con preselección, el primer clic
-        /// abre la confirmación y el segundo (dentro del plazo) envía las casillas al servidor.
+        /// Clic sobre el botón rojo (validación de fin de nivel). Solo vale en la fase de búsqueda y en tu
+        /// turno: el primer clic abre la confirmación (5 s) y el segundo envía la validación al servidor.
         /// </summary>
-        private void HandleRedButtonClick()
+        private void HandleRedButtonClick(OnlineMatchView view)
         {
-            if (preselectedCells.Count == 0)
+            // Ya hay una jugada esperando respuesta del servidor: no se duplica.
+            if (playInFlight)
+                return;
+
+            if (view == null || view.phase != OnlinePhase.Search || !view.IsMyTurn)
             {
                 redButtonPending = false;
                 redButtonHintUntil = Time.realtimeSinceStartup + redButtonHintSeconds;
-                ShowBubble("Marca tus casillas primero");
+                ShowBubble("Solo puedes validar en tu turno de búsqueda");
+                return;
+            }
+
+            PlayerController3D localPlayer = LocalPlayer;
+            if (localPlayer != null && redButton != null
+                && Vector3.Distance(localPlayer.transform.position, redButton.transform.position) > redButtonMaxDistance)
+            {
+                redButtonPending = false;
+                redButtonHintUntil = Time.realtimeSinceStartup + redButtonHintSeconds;
+                ShowBubble("Acércate al botón para validar");
                 return;
             }
 
@@ -911,32 +1060,34 @@ namespace WipedOut.Board
             ConfirmRedButton();
         }
 
-        /// <summary>Segundo clic dentro del plazo: envía la preselección como una única jugada de destape.</summary>
-        private void ConfirmRedButton()
+        /// <summary>
+        /// Segundo clic dentro del plazo: envía la jugada de validación. Si no quedaban casillas seguras se
+        /// completa el nivel; si quedaba alguna, el servidor quita una vida y la ronda continúa.
+        /// </summary>
+        private async void ConfirmRedButton()
         {
-            int[] cells = new int[preselectedCells.Count];
-            preselectedCells.CopyTo(cells);
+            if (playInFlight)
+                return;
 
             ResetRedButtonInteraction();
-            preselectedCells.Clear();
 
-            _ = onlineService.RevealManyAsync(cells);
-        }
+            OnlineMatchView result = await RunPlay(() => onlineService.ValidateAsync());
 
-        /// <summary>Marca/desmarca una casilla oculta como preselección local (sin revelarla al servidor).</summary>
-        private void TogglePreselection(OnlineMatchView view, int cellIndex)
-        {
-            if (view.cells == null || cellIndex < 0 || cellIndex >= view.cells.Length)
+            if (this == null)
                 return;
 
-            // Solo las casillas todavía ocultas (blancas) se pueden preseleccionar.
-            if (view.cells[cellIndex] != -1)
+            bool accepted = result != null
+                && (result.outcome == OnlineOutcome.Applied || result.outcome == OnlineOutcome.Replayed);
+
+            if (accepted)
                 return;
 
-            if (!preselectedCells.Add(cellIndex))
-                preselectedCells.Remove(cellIndex);
+            string message = result != null && !string.IsNullOrEmpty(result.message)
+                ? result.message
+                : "No se pudo enviar la validación. Vuelve a intentarlo.";
 
-            RefreshAllTiles();
+            redButtonHintUntil = Time.realtimeSinceStartup + redButtonHintSeconds;
+            ShowBubble(message);
         }
 
         private void ResetRedButtonInteraction()
@@ -961,18 +1112,6 @@ namespace WipedOut.Board
                     return true;
 
                 current = current.parent;
-            }
-
-            return false;
-        }
-
-        /// <summary>El rayo central alcanza el collider del botón rojo (o el de sus hijos).</summary>
-        private bool RayHitsRedButton(Ray ray)
-        {
-            foreach (RaycastHit hit in Physics.RaycastAll(ray, 100f))
-            {
-                if (BelongsToRedButton(hit.collider))
-                    return true;
             }
 
             return false;
@@ -1130,7 +1269,7 @@ namespace WipedOut.Board
                 return;
 
             PlayerController3D[] controllers =
-                FindObjectsByType<PlayerController3D>(FindObjectsSortMode.None);
+                FindObjectsByType<PlayerController3D>(FindObjectsInactive.Include, FindObjectsSortMode.None);
 
             foreach (PlayerController3D controller in controllers)
             {

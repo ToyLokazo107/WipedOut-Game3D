@@ -126,7 +126,7 @@ public class WipedOutModule
     /// <param name="expectedTurnNumber">Turno sobre el que el cliente cree estar jugando.</param>
     [CloudCodeFunction("PlayMove")]
     public async Task<string> PlayMove(
-        IExecutionContext context, string matchId, string requestId, int expectedTurnNumber, string kind, int cell, int[]? cells)
+        IExecutionContext context, string matchId, string requestId, int expectedTurnNumber, string kind, int cell, int[]? cells = null)
     {
         var playerId = RequirePlayer(context);
         RequireRequestId(requestId);
